@@ -1,0 +1,9 @@
+#!/bin/bash
+# Fake sysctl: an 8-core / 16-thread Intel Mac.
+case "$*" in
+  "-n machdep.cpu.brand_string") echo "Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz" ;;
+  "-n hw.nperflevels")           echo 1 ;;
+  "-n hw.physicalcpu")           echo 8 ;;
+  "-n hw.ncpu")                  echo 16 ;;
+  *) exec /usr/sbin/sysctl "$@" ;;
+esac

@@ -1,0 +1,3 @@
+#!/bin/bash
+# Fake scutil: a computer name far too long for the header row.
+echo "Somebody’s Extraordinarily Long-Named MacBook Pro With A Very Long Name"

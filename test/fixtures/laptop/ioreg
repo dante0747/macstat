@@ -1,0 +1,17 @@
+#!/bin/bash
+# Fake ioreg: a worn battery (78% of design capacity, 1043 cycles, 31.8 °C).
+if [[ "$*" == "-rn AppleSmartBattery" ]]; then
+  cat <<'X'
++-o AppleSmartBattery  <class AppleSmartBattery, id 0x100000abc, registered, matched, active, busy 0 (0 ms), retain 7>
+    {
+      "AppleRawMaxCapacity" = 3990
+      "BatteryData" = {"DesignCapacity"=5103,"CycleCount"=999}
+      "CycleCount" = 1043
+      "DesignCapacity" = 5103
+      "MaxCapacity" = 100
+      "Temperature" = 3187
+    }
+X
+else
+  exec /usr/sbin/ioreg "$@"
+fi

@@ -1,0 +1,11 @@
+#!/bin/bash
+# Fake pmset: a laptop at 14% battery whose CPU is throttled to 80% by heat.
+case "$*" in
+  "-g batt")
+    printf "Now drawing from 'Battery Power'\n"
+    printf " -InternalBattery-0 (id=12345)\t14%%; discharging; 0:47 remaining present: true\n" ;;
+  "-g therm")
+    printf "Note: No thermal warning level has been recorded\nCPU Power notify\n"
+    printf "\tCPU_Scheduler_Limit \t= 100\n\tCPU_Available_CPUs \t= 8\n\tCPU_Speed_Limit \t= 80\n" ;;
+  *) exec /usr/bin/pmset "$@" ;;
+esac

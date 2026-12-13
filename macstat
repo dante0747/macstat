@@ -1,0 +1,678 @@
+#!/bin/bash
+# shellcheck disable=SC2046  # splitting numeric command output into "set --" is intentional
+#
+#  macstat — a colorful performance & health report for your Mac
+#  https://github.com/dante0747/macstat · MIT License
+#
+#  Runs on the stock macOS /bin/bash (3.2). No sudo, no dependencies, no network.
+
+export LC_ALL=en_US.UTF-8   # "." decimals everywhere + unicode-aware string lengths
+shopt -s extglob
+
+VERSION=1.0.0
+W=78            # box width
+IW=$((W - 4))   # usable width inside a box
+LW=13           # label column width
+BW=28           # bar width
+
+# ─────────────────────────────── options ────────────────────────────────
+
+usage() {
+  cat <<EOF
+macstat $VERSION — a colorful performance & health report for macOS
+
+Usage: ${0##*/} [options]
+
+  -w, --watch [SECS]   live dashboard, refreshed every SECS seconds (default 3)
+                       press q to quit, any other key to refresh right away
+      --no-color       plain output (NO_COLOR=1 works too)
+      --color          force colors, e.g. when piping into 'less -R'
+  -v, --version        print the version
+  -h, --help           show this help
+EOF
+}
+
+WATCH=0 INTERVAL=3 USE_COLOR=1 FORCE_COLOR=0
+while (( $# )); do
+  case $1 in
+    -w|--watch)   WATCH=1; if [[ ${2:-} =~ ^[0-9]+$ ]]; then INTERVAL=$2; shift; fi ;;
+    --no-color)   USE_COLOR=0 ;;
+    --color)      FORCE_COLOR=1 ;;
+    -h|--help)    usage; exit 0 ;;
+    -v|--version) echo "macstat $VERSION"; exit 0 ;;
+    *) echo "macstat: unknown option '$1'" >&2; echo >&2; usage >&2; exit 1 ;;
+  esac
+  shift
+done
+[[ $(uname -s) == Darwin ]] || { echo "macstat: this tool only runs on macOS" >&2; exit 1; }
+if (( ! FORCE_COLOR )) && [[ ! -t 1 || -n ${NO_COLOR:-} ]]; then USE_COLOR=0; fi
+(( INTERVAL < 1 )) && INTERVAL=1
+
+# ─────────────────────────────── styling ────────────────────────────────
+
+ESC=$'\e'
+if (( USE_COLOR )); then
+  RST=$'\e[0m' BLD=$'\e[1m'
+  C_BOX=$'\e[38;5;240m' C_LBL=$'\e[38;5;246m' C_DIM=$'\e[38;5;244m'
+  C_OK=$'\e[38;5;114m' C_WARN=$'\e[38;5;221m' C_BAD=$'\e[38;5;203m'
+  T_FG=$'\e[38;5;237m' T_BG=$'\e[48;5;237m'          # empty bar track
+else
+  RST='' BLD='' C_BOX='' C_LBL='' C_DIM='' C_OK='' C_WARN='' C_BAD='' T_FG='' T_BG=''
+fi
+HEAT=(42 78 114 150 186 222 221 215 209 203 197)      # green → red along a bar
+RAINBOW=(81 75 69 105 141 177 213 212 211 210 209 215 221)
+PART=('' '▏' '▎' '▍' '▌' '▋' '▊' '▉')                 # 1/8 .. 7/8 of a cell
+
+# Helpers return their result in REPLY so that nothing needs a subshell.
+# Note: macOS bash 3.2 reads a multibyte character right after "$name" as part of
+# the name, so variables directly followed by one must always be written ${name}.
+
+fg()     { if (( USE_COLOR )); then REPLY="${ESC}[38;5;${1}m"; else REPLY=''; fi; }
+vislen() { local s=${1//${ESC}\[*([0-9;])m/}; REPLY=${#s}; }   # length without colors
+spaces() { printf -v REPLY '%*s' "$1" ''; }
+hline()  { local s; printf -v s '%*s' "$1" ''; REPLY=${s// /─}; }
+calc()   { REPLY=$(awk "BEGIN { printf \"%.1f\", $1 }"); }
+
+# "45.27" -> 452 (tenths of a unit; integer-only bash math from here on)
+tenths() {
+  local v=${1:-0} ip fp=0
+  if [[ $v == *.* ]]; then ip=${v%%.*}; fp=${v#*.}; fp=${fp:0:1}; else ip=$v; fi
+  [[ $ip =~ ^[0-9]+$ ]] || ip=0
+  [[ $fp =~ ^[0-9]$ ]] || fp=0
+  REPLY=$(( 10#$ip * 10 + 10#$fp ))
+}
+pct() { printf -v REPLY '%5s' "$(( $1 / 10 )).$(( $1 % 10 ))%"; }  # tenths -> " 45.3%"
+
+# color for a value in tenths of a percent:  sev <tenths> [warn=700] [bad=900]
+sev() {
+  if (( $1 >= ${3:-900} )); then REPLY=$C_BAD
+  elif (( $1 >= ${2:-700} )); then REPLY=$C_WARN
+  else REPLY=$C_OK; fi
+}
+
+# bytes -> "29.0 GB":  human <bytes> [1024|1000]
+human() {
+  local b=${1%%.*} base=${2:-1024} i=0 d=1 x u=(B KB MB GB TB PB)
+  [[ $b =~ ^[0-9]+$ ]] || b=0
+  # move to the next unit from 1000 up, so 1006 MB reads "1.0 GB" (never 4 digits)
+  while (( b >= d * 1000 && i < 5 )); do d=$(( d * base )); i=$(( i + 1 )); done
+  if (( i == 0 )); then REPLY="$b B"; return; fi
+  x=$(( (b * 10 + d / 2) / d ))
+  if (( x >= 1000 )); then REPLY="$(( (x + 5) / 10 )) ${u[i]}"
+  else REPLY="$(( x / 10 )).$(( x % 10 )) ${u[i]}"; fi
+}
+
+# truncate or pad plain text to a width:  fit <text> <width> [r]
+fit() {
+  local s=$1 n=$2 len p=''
+  len=${#s}
+  if (( len > n )); then s="${s:0:n-1}…"; len=$n; fi
+  (( len < n )) && printf -v p '%*s' $(( n - len )) ''
+  if [[ ${3:-} == r ]]; then REPLY="$p$s"; else REPLY="$s$p"; fi
+}
+
+# cut colored text down to n visible characters, ending in "…":  clip <text> <n>
+clip() {
+  local s=$1 n=$2 out='' c seq i=0 vis=0 len=${#1}
+  while (( i < len )); do
+    c=${s:i:1}
+    if [[ $c == "$ESC" ]]; then
+      seq=${s:i}; seq="${seq%%m*}m"; out+=$seq; i=$(( i + ${#seq} )); continue
+    fi
+    if (( vis == n - 1 )); then out+='…'; break; fi
+    out+=$c; vis=$(( vis + 1 )); i=$(( i + 1 ))
+  done
+  REPLY="$out$RST"
+}
+
+# smooth progress bar:  bar <percent> <width> [heat|<256-color>]
+bar() {
+  local w=$2 mode=${3:-heat} t i e full rem col s=''
+  tenths "$1"; t=$REPLY; (( t > 1000 )) && t=1000
+  e=$(( (t * w * 8 + 500) / 1000 )); full=$(( e / 8 )); rem=$(( e % 8 ))
+  for (( i = 0; i < w; i++ )); do
+    if (( USE_COLOR )); then
+      if [[ $mode == heat ]]; then col=${HEAT[i * ${#HEAT[@]} / w]}; else col=$mode; fi
+      if (( i < full )); then s+="${ESC}[38;5;${col}m█"
+      elif (( i == full && rem > 0 )); then s+="${ESC}[38;5;${col}m${T_BG}${PART[rem]}${ESC}[49m"
+      else s+="${T_FG}█"; fi
+    else
+      if (( i < full )); then s+='█'
+      elif (( i == full && rem > 0 )); then s+=${PART[rem]}
+      else s+='░'; fi
+    fi
+  done
+  REPLY="$s$RST"
+}
+
+# stacked bar:  stack <width> <total> <amount:color:char>...
+stack() {
+  local w=$1 total=$2 pos=0 cum=0 end seg b rest col ch s=''
+  shift 2
+  (( total > 0 )) || total=1
+  for seg in "$@"; do
+    b=${seg%%:*}; rest=${seg#*:}; col=${rest%%:*}; ch=${rest#*:}
+    cum=$(( cum + b )); end=$(( (cum * w + total / 2) / total )); (( end > w )) && end=$w
+    (( USE_COLOR )) && ch="${ESC}[38;5;${col}m█"
+    for (( ; pos < end; pos++ )); do s+=$ch; done
+  done
+  for (( ; pos < w; pos++ )); do if (( USE_COLOR )); then s+="${T_FG}█"; else s+='·'; fi; done
+  REPLY="$s$RST"
+}
+
+# ───────────────────────────── box drawing ──────────────────────────────
+
+OUT=''
+emit() { OUT+="$1"$'\n'; }
+
+# row <content> [left-border-color] [right-border-color]
+row() {
+  local s=$1 L=${2:-$C_BOX} R=${3:-$C_BOX} pad=''
+  vislen "$s"
+  if (( REPLY > IW )); then clip "$s" "$IW"; s=$REPLY
+  elif (( REPLY < IW )); then spaces $(( IW - REPLY )); pad=$REPLY; fi
+  emit "${L}│${RST} ${s}${RST}${pad} ${R}│${RST}"
+}
+kv() { fit "$1" $(( LW - 1 )); row "${C_LBL}${REPLY}${RST} $2"; }
+lr() { # left- and right-aligned content -> REPLY
+  local l r; vislen "$1"; l=$REPLY; vislen "$2"; r=$REPLY
+  spaces $(( IW - l - r > 1 ? IW - l - r : 1 )); REPLY="$1$REPLY$2"
+}
+box_open() { # <icon> <title> <accent-color>
+  local t=" $1 $2 " d
+  vislen "$t"; hline $(( W - 3 - REPLY )); d=$REPLY
+  fg "$3"
+  emit "${C_BOX}╭─${RST}${REPLY}${BLD}${t}${RST}${C_BOX}${d}╮${RST}"
+}
+box_close() { hline $(( W - 2 )); emit "${C_BOX}╰${REPLY}╯${RST}"; }
+
+# ──────────────────────────── data: static ──────────────────────────────
+
+collect_static() {
+  local nl i n name parts='' g
+  HOST=$(scutil --get ComputerName 2>/dev/null) || HOST=$(hostname -s)
+  NCPU=$(sysctl -n hw.ncpu)
+  MEM_TOTAL=$(sysctl -n hw.memsize)
+
+  # "Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz" -> "Intel Core i9-9880H"
+  CHIP=$(sysctl -n machdep.cpu.brand_string 2>/dev/null)
+  CHIP=${CHIP//(R)/}; CHIP=${CHIP//(TM)/}; CHIP=${CHIP%% @ *}; CHIP=${CHIP% CPU}
+  CHIP=${CHIP//  / }
+  : "${CHIP:=$(sysctl -n hw.model)}"
+
+  MODEL=$(system_profiler SPHardwareDataType 2>/dev/null | awk -F': ' '/Model Name/ { print $2; exit }')
+  [[ -n $MODEL ]] || MODEL=$(sysctl -n hw.model)
+  OS_VER=$(sw_vers -productVersion) OS_BUILD=$(sw_vers -buildVersion)
+  case ${OS_VER%%.*} in
+    11) OS_NAME="Big Sur" ;; 12) OS_NAME=Monterey ;; 13) OS_NAME=Ventura ;;
+    14) OS_NAME=Sonoma ;;    15) OS_NAME=Sequoia ;;  26) OS_NAME=Tahoe ;;
+    *)  OS_NAME='' ;;
+  esac
+  BOOT=$(sysctl -n kern.boottime | awk -F'[ ,]+' '{ print $4 }')
+
+  # core clusters on Apple silicon, e.g. "6 Super + 12 Performance"
+  nl=$(sysctl -n hw.nperflevels 2>/dev/null)
+  if (( ${nl:-0} > 1 )); then
+    for (( i = 0; i < nl; i++ )); do
+      n=$(sysctl -n "hw.perflevel$i.physicalcpu"); name=$(sysctl -n "hw.perflevel$i.name")
+      parts+="${parts:+ + }$n $name"
+    done
+    CORES="$NCPU cores ($parts)"
+  else
+    n=$(sysctl -n hw.physicalcpu)
+    if (( n == NCPU )); then CORES="$n cores"; else CORES="$n cores · $NCPU threads"; fi
+  fi
+
+  g=$(ioreg -rc IOAccelerator -d 1 2>/dev/null | awk -F' = ' '
+        /"model" = / && !hm { m = $2; hm = 1 }
+        /"gpu-core-count" = / && !hc { c = $2; hc = 1 }
+        END { gsub(/[<>"]/, "", m); print c "\t" m }')
+  GPU_CORES=${g%%$'\t'*}; GPU_MODEL=${g#*$'\t'}
+  [[ -n $GPU_MODEL ]] || GPU_MODEL=$(system_profiler SPDisplaysDataType 2>/dev/null | awk -F': ' '/Chipset Model/ { print $2; exit }')
+
+  ROOT_NAME=$(diskutil info / 2>/dev/null | awk -F': +' '/Volume Name/ { print $2; exit }')
+  : "${ROOT_NAME:=Macintosh HD}"
+}
+
+# ──────────────────────────── data: live ────────────────────────────────
+
+net_bytes() { # rx and tx byte counters of the default interface
+  netstat -ib -I "$NET_IF" 2>/dev/null | awk '$3 ~ /^<Link/ { print $(NF-4), $(NF-1); exit }'
+}
+
+collect() {
+  local f=$TMPD top_pid r1=0 t1=0 r2=0 t2=0 k a b c internal pids p n j th b_out line
+  local main size avail mnt name
+
+  # Everything that needs a time window samples in parallel during one second.
+  top -l 2 -s 1 -n 8 -o cpu -stats pid,command,cpu >"$f/cpu" 2>/dev/null & top_pid=$!
+  top -l 1 -n 6 -o mem -stats pid,command,mem >"$f/mem" 2>/dev/null &
+  iostat -d -c 2 -w 1 >"$f/io" 2>/dev/null &
+
+  NET_IF=$(route -n get default 2>/dev/null | awk '/interface:/ { print $2; exit }')
+  [[ -n $NET_IF ]] && { set -- $(net_bytes); r1=${1:-0}; t1=${2:-0}; }
+  sleep 1
+  [[ -n $NET_IF ]] && { set -- $(net_bytes); r2=${1:-0}; t2=${2:-0}; }
+  NET_RX=$r2 NET_TX=$t2 NET_RX_RATE=$(( r2 - r1 )) NET_TX_RATE=$(( t2 - t1 ))
+  (( NET_RX_RATE < 0 )) && NET_RX_RATE=0
+  (( NET_TX_RATE < 0 )) && NET_TX_RATE=0
+  NET_IP='' NET_PORT=''
+  if [[ -n $NET_IF ]]; then
+    NET_IP=$(ipconfig getifaddr "$NET_IF" 2>/dev/null)
+    NET_PORT=$(networksetup -listallhardwareports 2>/dev/null | awk -v d="$NET_IF" '
+      /^Hardware Port:/ { sub(/^Hardware Port: /, ""); p = $0 }
+      $0 == "Device: " d { print p; exit }')
+    [[ -z $NET_PORT && $NET_IF == utun* ]] && NET_PORT="VPN tunnel"
+  fi
+
+  # memory, with the same categories as Activity Monitor
+  internal=$(sysctl -n vm.page_pageable_internal_count 2>/dev/null)
+  set -- $(vm_stat | awk -v internal="${internal:-0}" '
+    /page size of/ { for (i = 1; i <= NF; i++) if ($i == "of") ps = $(i + 1) }
+    /^Pages wired down/             { wired = $NF + 0 }
+    /^Pages purgeable/              { purg  = $NF + 0 }
+    /^File-backed pages/            { fileb = $NF + 0 }
+    /^Pages occupied by compressor/ { comp  = $NF + 0 }
+    /^Anonymous pages/              { anon  = $NF + 0 }
+    END {
+      if (internal == 0) internal = anon
+      app = (internal - purg) * ps; if (app < 0) app = 0
+      printf "%.0f %.0f %.0f %.0f\n", app, wired * ps, comp * ps, (fileb + purg) * ps
+    }')
+  MEM_APP=${1:-0} MEM_WIRED=${2:-0} MEM_COMP=${3:-0} MEM_CACHED=${4:-0}
+  MEM_USED=$(( MEM_APP + MEM_WIRED + MEM_COMP ))
+  MEM_PRESSURE=$(sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null)
+  MEM_AVAIL_PCT=$(sysctl -n kern.memorystatus_level 2>/dev/null)
+  SWAP_USED=$(sysctl -n vm.swapusage 2>/dev/null | awk '
+    { for (i = 1; i <= NF; i++) if ($i == "used") v = $(i + 2) }
+    END { u = substr(v, length(v))
+          printf "%.0f\n", (v + 0) * (u == "G" ? 1073741824 : u == "M" ? 1048576 : u == "K" ? 1024 : 1) }')
+
+  # load and uptime
+  set -- $(sysctl -n vm.loadavg | tr -d '{}')
+  LOAD1=${1:-0} LOAD5=${2:-0} LOAD15=${3:-0}
+  UP_SECS=$(( $(date +%s) - BOOT ))
+  UP_DAYS=$(( UP_SECS / 86400 ))
+  a=$(( UP_SECS % 86400 / 3600 )) b=$(( UP_SECS % 3600 / 60 ))
+  if (( UP_DAYS )); then UPTIME="${UP_DAYS}d ${a}h ${b}m"; elif (( a )); then UPTIME="${a}h ${b}m"; else UPTIME="${b}m"; fi
+
+  # disks: the startup volume plus anything mounted under /Volumes
+  DISK_NAME=() DISK_SIZE=() DISK_AVAIL=()
+  main=/System/Volumes/Data; [[ -d $main ]] || main=/
+  while IFS=$'\t' read -r size avail mnt; do
+    if [[ $mnt == "$main" ]]; then name=$ROOT_NAME
+    elif [[ $mnt == /Volumes/* && $mnt != /Volumes/Recovery && $mnt != /Volumes/.* && $mnt != /Volumes/com.apple.* ]]; then
+      name=${mnt#/Volumes/}
+    else continue; fi
+    DISK_NAME+=("$name"); DISK_SIZE+=("$(( size * 1024 ))"); DISK_AVAIL+=("$(( avail * 1024 ))")
+  done < <(df -k 2>/dev/null | awk 'NR > 1 && $1 ~ /^\/dev\// {
+             m = $9; for (i = 10; i <= NF; i++) m = m " " $i; print $2 "\t" $4 "\t" m }')
+
+  # thermal state
+  th=$(pmset -g therm 2>/dev/null)
+  THERM=0 THERM_LIMIT=$(awk -F'= *' '/CPU_Speed_Limit/ { print $2 + 0; exit }' <<< "$th")
+  if [[ -n $THERM_LIMIT ]] && (( THERM_LIMIT < 100 )); then THERM=2
+  elif grep -i 'warning level' <<< "$th" | grep -qvi '^note: no '; then THERM=1; fi
+
+  # power and battery
+  b_out=$(pmset -g batt 2>/dev/null)
+  POWER_SRC=$(sed -n "s/.*drawing from '\(.*\)'.*/\1/p" <<< "$b_out")
+  BATT=0
+  if line=$(grep InternalBattery <<< "$b_out"); then
+    BATT=1
+    BATT_PCT=$(grep -oE '[0-9]+%' <<< "$line" | tr -d %)
+    BATT_STATE=$(awk -F'; *' '{ print $2 }' <<< "$line")
+    BATT_TIME=$(grep -oE '[0-9]+:[0-9]+ remaining' <<< "$line" | cut -d' ' -f1)
+    set -- $(ioreg -rn AppleSmartBattery 2>/dev/null | awk '
+      $2 == "=" { k = $1; gsub(/"/, "", k); v[k] = $3 }
+      END { raw = v["AppleRawMaxCapacity"]; if (raw == "") raw = v["MaxCapacity"]
+            print v["CycleCount"] + 0, v["DesignCapacity"] + 0, raw + 0, v["Temperature"] + 0 }')
+    BATT_CYCLES=${1:-0} BATT_DESIGN=${2:-0} BATT_MAX=${3:-0} BATT_TEMP=${4:-0}
+    BATT_HEALTH=''
+    (( BATT_DESIGN > 0 && BATT_MAX > 100 )) && BATT_HEALTH=$(( BATT_MAX * 100 / BATT_DESIGN ))
+  fi
+
+  wait   # for the one-second samplers
+
+  # GPU utilization (read after the wait, so it is fresh)
+  set -- $(ioreg -rc IOAccelerator -d 1 2>/dev/null | awk '
+    !hu && match($0, /"Device Utilization %"=[0-9]+/) { s = substr($0, RSTART, RLENGTH); sub(/.*=/, "", s); u = s; hu = 1 }
+    !hm && match($0, /"In use system memory"=[0-9]+/) { s = substr($0, RSTART, RLENGTH); sub(/.*=/, "", s); m = s; hm = 1 }
+    END { print (hu ? u : "-"), (hm ? m : 0) }')
+  GPU_UTIL=${1:--} GPU_MEM=${2:-0}
+
+  IO_MBS=$(awk 'NR == 4 { for (i = 3; i <= NF; i += 3) s += $i; printf "%.1f", s }' "$f/io")
+
+  # CPU usage and busiest processes, from top's second (one-second delta) sample
+  CPU_USER=0 CPU_SYS=0 CPU_IDLE=100 N_PROCS='?' N_RUN='?' N_THREADS='?'
+  PC_PID=() PC_VAL=() PC_NAME=() PM_PID=() PM_VAL=() PM_NAME=()
+  while IFS=$'\t' read -r k a b c; do
+    case $k in
+      CPU)   CPU_USER=$a CPU_SYS=$b CPU_IDLE=$c ;;
+      PROCS) N_PROCS=$a N_RUN=$b N_THREADS=$c ;;
+      P)     PC_PID+=("$a"); PC_VAL+=("$b"); PC_NAME+=("$c") ;;
+    esac
+  done < <(awk -v me="$top_pid" '
+    /^Processes:/ {
+      s++
+      if (s == 2) for (i = 2; i <= NF; i++) {
+        if ($i ~ /^total/) tot = $(i - 1); if ($i ~ /^running/) run = $(i - 1); if ($i ~ /^threads/) thr = $(i - 1) }
+      next }
+    s == 2 && /^CPU usage:/ { u = $3; y = $5; d = $7; gsub(/%/, "", u); gsub(/%/, "", y); gsub(/%/, "", d) }
+    s == 2 && /^PID/ { rows = 1; next }
+    rows && $1 ~ /^[0-9]+$/ && $1 != me && n < 5 {
+      name = $2; for (i = 3; i < NF; i++) name = name " " $i
+      printf "P\t%s\t%s\t%s\n", $1, $NF, name; n++ }
+    END { if (u != "") printf "CPU\t%.1f\t%.1f\t%s\n", u, y, d
+          if (tot != "") printf "PROCS\t%s\t%s\t%s\n", tot, run, thr }' "$f/cpu")
+  calc "100 - $CPU_IDLE"; CPU_USED=$REPLY
+
+  while IFS=$'\t' read -r a b c; do
+    PM_PID+=("$a"); PM_VAL+=("$b"); PM_NAME+=("$c")
+  done < <(awk '
+    /^PID/ { rows = 1; next }
+    rows && $1 ~ /^[0-9]+$/ && n < 5 {
+      v = $NF; sub(/[+-]$/, "", v); u = substr(v, length(v))
+      m = (u == "G") ? 1073741824 : (u == "M") ? 1048576 : (u == "K") ? 1024 : 1
+      name = $2; for (i = 3; i < NF; i++) name = name " " $i
+      printf "%s\t%.0f\t%s\n", $1, (v + 0) * m, name; n++ }' "$f/mem")
+
+  # top cuts names at 16 characters; ask ps for the full ones
+  pids="${PC_PID[*]} ${PM_PID[*]}"; pids=${pids// /,}; pids=${pids#,}; pids=${pids%,}
+  if [[ -n $pids ]]; then
+    while IFS=$'\t' read -r p n; do
+      for j in "${!PC_PID[@]}"; do [[ ${PC_PID[j]} == "$p" ]] && PC_NAME[j]=$n; done
+      for j in "${!PM_PID[@]}"; do [[ ${PM_PID[j]} == "$p" ]] && PM_NAME[j]=$n; done
+    done < <(ps -o pid=,comm= -p "$pids" 2>/dev/null |
+             awk '{ p = $1; sub(/^ *[0-9]+ +/, ""); sub(/.*\//, ""); if ($0 != "") print p "\t" $0 }')
+  fi
+}
+
+# ─────────────────────────────── sections ───────────────────────────────
+
+section_header() {
+  local s='' i n=$(( W - 2 )) np=${#RAINBOW[@]} L='' R='' os dt
+  if (( USE_COLOR )); then
+    for (( i = 0; i < n; i++ )); do s+="${ESC}[38;5;${RAINBOW[i * np / n]}m─"; done
+    fg "${RAINBOW[0]}"; L=$REPLY; fg "${RAINBOW[np - 1]}"; R=$REPLY
+  else
+    hline "$n"; s=$REPLY
+  fi
+  os="macOS ${OS_NAME:+$OS_NAME }$OS_VER ($OS_BUILD)"
+  dt=$(date '+%a %d %b %Y · %H:%M:%S')
+  emit "${L}╭${s}${R}╮${RST}"
+  fg 213; lr "${REPLY}◆${RST} ${BLD}${HOST}${RST}" "${C_DIM}${dt}${RST}"; row "$REPLY" "$L" "$R"
+  row "${MODEL} ${C_DIM}·${RST} ${CHIP} ${C_DIM}·${RST} $(( MEM_TOTAL / 1073741824 )) GB ${C_DIM}·${RST} ${os}" "$L" "$R"
+  row "${C_DIM}up ${UPTIME} · since $(date -r "$BOOT" '+%a %d %b, %H:%M') · user ${USER}${RST}" "$L" "$R"
+  emit "${L}╰${s}${R}╯${RST}"
+}
+
+section_cpu() {
+  local t c v lp
+  box_open "▣" "CPU" 117
+  kv "Chip" "${BLD}${CHIP}${RST} ${C_DIM}·${RST} ${CORES}"
+  tenths "$CPU_USED"; t=$REPLY; sev "$t"; c=$REPLY; pct "$t"; v=$REPLY
+  bar "$CPU_USED" "$BW"
+  kv "Usage" "$REPLY  ${c}${BLD}${v}${RST}   ${C_DIM}user ${CPU_USER}% · sys ${CPU_SYS}%${RST}"
+  calc "$LOAD1 * 100 / $NCPU"; lp=$REPLY
+  tenths "$lp"; sev "$REPLY"; c=$REPLY
+  printf -v v '%5s' "$LOAD1"
+  bar "$lp" "$BW"
+  kv "Load" "$REPLY  ${c}${BLD}${v}${RST}   ${C_DIM}5m ${LOAD5} · 15m ${LOAD15}${RST}"
+  kv "Tasks" "${N_PROCS} processes ${C_DIM}·${RST} ${N_THREADS} threads ${C_DIM}·${RST} ${N_RUN} running"
+  box_close
+}
+
+legend() { # <color> <char> <label> <bytes>  -> REPLY
+  local sw l
+  if (( USE_COLOR )); then fg "$1"; sw="${REPLY}■${RST}"; else sw=$2; fi
+  fit "$3" 11; l=$REPLY
+  human "$4"; fit "$REPLY" 8 r
+  REPLY="$sw ${C_LBL}${l}${RST}${REPLY}"
+}
+
+section_memory() {
+  local t c v used total a b ps swap
+  box_open "▤" "Memory" 183
+  t=$(( MEM_USED * 1000 / MEM_TOTAL ))
+  sev "$t" 750 900; c=$REPLY; pct "$t"; v=$REPLY
+  human "$MEM_USED"; used=$REPLY; human "$MEM_TOTAL"; total=$REPLY
+  stack "$BW" "$MEM_TOTAL" "$MEM_APP:75:█" "$MEM_WIRED:215:▓" "$MEM_COMP:176:▒" "$MEM_CACHED:30:░"
+  kv "Used" "$REPLY  ${c}${BLD}${v}${RST}   ${used} ${C_DIM}of${RST} ${total}"
+  legend 75 '█' "App" "$MEM_APP"; a=$REPLY
+  legend 176 '▒' "Compressed" "$MEM_COMP"; b=$REPLY
+  kv "" "$a    $b"
+  legend 215 '▓' "Wired" "$MEM_WIRED"; a=$REPLY
+  legend 30 '░' "Cached" "$MEM_CACHED"; b=$REPLY
+  kv "" "$a    $b"
+  case $MEM_PRESSURE in
+    4) ps="${C_BAD}● Critical${RST}" ;;
+    2) ps="${C_WARN}● Elevated${RST}" ;;
+    *) ps="${C_OK}● Normal${RST}" ;;
+  esac
+  human "$SWAP_USED"; swap=$REPLY
+  kv "Pressure" "$ps   ${C_DIM}${MEM_AVAIL_PCT:-?}% available · swap ${swap} used${RST}"
+  box_close
+}
+
+section_gpu() {
+  local c v m
+  box_open "◈" "GPU" 156
+  kv "Chip" "${BLD}${GPU_MODEL:-unknown}${RST}${GPU_CORES:+ ${C_DIM}·${RST} $GPU_CORES cores}"
+  if [[ $GPU_UTIL != - ]]; then
+    sev "$(( GPU_UTIL * 10 ))"; c=$REPLY; pct "$(( GPU_UTIL * 10 ))"; v=$REPLY
+    human "$GPU_MEM"; m=$REPLY
+    bar "$GPU_UTIL" "$BW"
+    kv "Usage" "$REPLY  ${c}${BLD}${v}${RST}   ${C_DIM}${m} memory in use${RST}"
+  else
+    kv "Usage" "${C_DIM}not reported by this GPU${RST}"
+  fi
+  box_close
+}
+
+section_disks() {
+  local i used t c v free total
+  box_open "◉" "Storage" 222
+  for i in "${!DISK_NAME[@]}"; do
+    used=$(( DISK_SIZE[i] - DISK_AVAIL[i] ))
+    t=$(( DISK_SIZE[i] > 0 ? used * 1000 / DISK_SIZE[i] : 0 ))
+    sev "$t" 800 900; c=$REPLY; pct "$t"; v=$REPLY
+    human "${DISK_AVAIL[i]}" 1000; free=$REPLY
+    human "${DISK_SIZE[i]}" 1000; total=$REPLY
+    bar "$(( t / 10 )).$(( t % 10 ))" "$BW"
+    kv "${DISK_NAME[i]}" "$REPLY  ${c}${BLD}${v}${RST}   ${free} free ${C_DIM}of ${total}${RST}"
+  done
+  kv "Activity" "${IO_MBS:-0.0} MB/s ${C_DIM}read + write right now${RST}"
+  box_close
+}
+
+section_network() {
+  local rx tx rxt txt dn up
+  box_open "⇅" "Network" 80
+  if [[ -z $NET_IF ]]; then
+    kv "Status" "${C_WARN}● offline${RST} ${C_DIM}— no default route${RST}"
+  else
+    kv "Interface" "${BLD}${NET_PORT:-$NET_IF}${RST} ${C_DIM}(${NET_IF})${RST}${NET_IP:+ ${C_DIM}·${RST} $NET_IP}"
+    human "$NET_RX_RATE" 1000; fit "$REPLY/s" 11; rx=$REPLY
+    human "$NET_TX_RATE" 1000; tx="$REPLY/s"
+    human "$NET_RX" 1000; fit "$REPLY" 11; rxt=$REPLY
+    human "$NET_TX" 1000; txt=$REPLY
+    fg 114; dn=$REPLY; fg 117; up=$REPLY
+    kv "Right now" "${dn}↓${RST} ${BLD}${rx}${RST}  ${up}↑${RST} ${BLD}${tx}${RST}"
+    kv "Transferred" "${dn}↓${RST} ${rxt}  ${up}↑${RST} ${txt}  ${C_DIM}since the link came up${RST}"
+  fi
+  box_close
+}
+
+section_power() {
+  local col st extra b v
+  box_open "ϟ" "Power & Thermal" 210
+  if (( BATT )); then
+    if (( BATT_PCT <= 20 )); then col=203; elif (( BATT_PCT <= 50 )); then col=221; else col=114; fi
+    bar "$BATT_PCT" "$BW" "$col"; b=$REPLY
+    st=$BATT_STATE
+    case $BATT_STATE in
+      charging)    [[ -n $BATT_TIME && $BATT_TIME != 0:00 ]] && st+=" · $BATT_TIME to full" ;;
+      discharging) [[ -n $BATT_TIME ]] && st+=" · $BATT_TIME left" ;;
+    esac
+    fg "$col"; printf -v v '%5s' "$BATT_PCT%"
+    kv "Battery" "$b  ${REPLY}${BLD}${v}${RST}   $st"
+    extra=''
+    [[ -n $BATT_HEALTH ]] && extra="${BATT_HEALTH}% of design capacity · "
+    extra+="${BATT_CYCLES} cycles"
+    (( BATT_TEMP > 0 )) && extra+=" · $(( BATT_TEMP / 100 )).$(( BATT_TEMP % 100 / 10 ))°C"
+    kv "Health" "$extra"
+  else
+    kv "Power" "${POWER_SRC:-AC Power} ${C_DIM}· no battery${RST}"
+  fi
+  case $THERM in
+    2) kv "Thermal" "${C_BAD}● Throttled${RST} ${C_DIM}— CPU limited to ${THERM_LIMIT}% by heat${RST}" ;;
+    1) kv "Thermal" "${C_WARN}● Warm${RST} ${C_DIM}— macOS has logged a thermal warning${RST}" ;;
+    *) kv "Thermal" "${C_OK}● Nominal${RST} ${C_DIM}— running at full speed${RST}" ;;
+  esac
+  box_close
+}
+
+section_procs() {
+  local i n max l r name v bars
+  box_open "≡" "Top Processes" 147
+  fg 117; l="${REPLY}${BLD}By CPU${RST}"
+  fg 183; r="${REPLY}${BLD}By Memory${RST}"
+  spaces 30; row "  $l$REPLY$r"
+  n=${#PC_PID[@]}; (( ${#PM_PID[@]} > n )) && n=${#PM_PID[@]}
+  max=${PM_VAL[0]:-1}; (( max > 0 )) || max=1
+  for (( i = 0; i < n; i++ )); do
+    l='' r=''
+    if [[ -n ${PC_PID[i]:-} ]]; then
+      fit "${PC_NAME[i]}" 18; name=$REPLY
+      printf -v v '%6s' "${PC_VAL[i]}%"
+      bar "${PC_VAL[i]}" 6 117; bars=$REPLY
+      l="${name} ${bars} ${BLD}${v}${RST}"
+    else
+      spaces 32; l=$REPLY
+    fi
+    if [[ -n ${PM_PID[i]:-} ]]; then
+      fit "${PM_NAME[i]}" 18; name=$REPLY
+      human "${PM_VAL[i]}"; fit "$REPLY" 8 r; v=$REPLY
+      bar "$(( PM_VAL[i] * 100 / max ))" 6 183; bars=$REPLY
+      r="${name} ${bars} ${BLD}${v}${RST}"
+    fi
+    row "  $l    $r"
+  done
+  box_close
+}
+
+section_health() {
+  local items=() nwarn=0 nbad=0 t i used free lvl msg icon verdict
+  check() { items+=("$1|$2"); (( $1 == 1 )) && nwarn=$(( nwarn + 1 )); (( $1 == 2 )) && nbad=$(( nbad + 1 )); }
+
+  tenths "$CPU_USED"; t=$REPLY
+  if (( t >= 900 )); then check 2 "CPU is maxed out (${CPU_USED}% busy)"
+  elif (( t >= 700 )); then check 1 "CPU is working hard (${CPU_USED}% busy)"
+  else check 0 "CPU has headroom (${CPU_USED}% busy)"; fi
+
+  case $MEM_PRESSURE in
+    4) check 2 "Memory pressure is critical — quit some apps" ;;
+    2) check 1 "Memory pressure is elevated" ;;
+    *) check 0 "Memory pressure is normal" ;;
+  esac
+  if (( SWAP_USED > 2147483648 )); then human "$SWAP_USED"; check 1 "$REPLY swapped out to disk"; fi
+
+  for i in "${!DISK_NAME[@]}"; do
+    used=$(( DISK_SIZE[i] - DISK_AVAIL[i] )); t=$(( DISK_SIZE[i] > 0 ? used * 1000 / DISK_SIZE[i] : 0 ))
+    human "${DISK_AVAIL[i]}" 1000; free=$REPLY
+    if (( t >= 900 )); then check 2 "${DISK_NAME[i]} is almost full ($free left)"
+    elif (( t >= 800 )); then check 1 "${DISK_NAME[i]} is getting full ($free left)"
+    elif (( i == 0 )); then check 0 "${DISK_NAME[i]} has plenty of space ($free free)"; fi
+  done
+
+  case $THERM in
+    2) check 2 "CPU is thermally throttled to ${THERM_LIMIT}%" ;;
+    1) check 1 "A thermal warning has been recorded" ;;
+    *) check 0 "No thermal throttling" ;;
+  esac
+
+  if (( BATT )); then
+    if [[ -n $BATT_HEALTH ]] && (( BATT_HEALTH < 80 )); then check 1 "Battery is at ${BATT_HEALTH}% of its original capacity"
+    elif [[ -n $BATT_HEALTH ]]; then check 0 "Battery health is good (${BATT_HEALTH}%)"; fi
+    if [[ $BATT_STATE == discharging ]] && (( BATT_PCT <= 15 )); then check 2 "Battery is low (${BATT_PCT}%) — plug in soon"; fi
+  fi
+
+  (( UP_DAYS >= 30 )) && check 1 "Up for ${UP_DAYS} days — a restart can free up resources"
+
+  if (( nbad )); then verdict="${C_BAD}${BLD}needs attention${RST}"
+  elif (( nwarn )); then verdict="${C_WARN}${BLD}mostly fine${RST}"
+  else verdict="${C_OK}${BLD}all clear${RST}"; fi
+
+  box_open "✚" "Health" 114
+  for i in "${items[@]}"; do
+    lvl=${i%%|*} msg=${i#*|}
+    case $lvl in
+      2) icon="${C_BAD}✗${RST}" ;;
+      1) icon="${C_WARN}▲${RST}" ;;
+      *) icon="${C_OK}✓${RST}" ;;
+    esac
+    row "$icon  $msg"
+  done
+  row ""
+  if (( nbad + nwarn == 0 )); then
+    lr "${C_DIM}Overall${RST}" "$verdict ${C_OK}✓${RST}"
+  else
+    lr "${C_DIM}Overall${RST}" "$verdict ${C_DIM}· $(( nbad + nwarn )) item(s) to look at${RST}"
+  fi
+  row "$REPLY"
+  box_close
+}
+
+render() {
+  OUT=''
+  section_header
+  section_cpu
+  section_memory
+  section_gpu
+  section_disks
+  section_network
+  section_power
+  section_procs
+  section_health
+  if (( WATCH )); then
+    emit "${C_DIM}  macstat $VERSION · refreshing every ${INTERVAL}s · q to quit${RST}"
+  else
+    emit "${C_DIM}  macstat $VERSION · tip: run with -w for a live dashboard${RST}"
+  fi
+}
+
+# ───────────────────────────────── main ─────────────────────────────────
+
+TMPD=$(mktemp -d "${TMPDIR:-/tmp}/macstat.XXXXXX") || exit 1
+cleanup() {
+  rm -rf "$TMPD"
+  if (( WATCH )) && [[ -t 1 ]]; then printf '\e[?25h\e[?1049l'; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+trap 'exit 129' HUP
+
+collect_static
+
+if (( WATCH )); then
+  [[ -t 1 ]] && printf '\e[?1049h\e[?25l\e[H\e[2J  sampling…'
+  while :; do
+    start=$SECONDS
+    collect
+    render
+    printf '\e[H%s\e[J' "${OUT//$'\n'/$'\e[K\n'}"
+    left=$(( INTERVAL - (SECONDS - start) )); (( left < 1 )) && left=1
+    if [[ -t 0 ]]; then
+      if read -rsn1 -t "$left" key && [[ $key == [qQ] ]]; then exit 0; fi
+    else
+      sleep "$left"
+    fi
+  done
+else
+  [[ -t 1 ]] && printf '%s' "${C_DIM}  sampling for a second…${RST}"
+  collect
+  render
+  [[ -t 1 ]] && printf '\r\e[K'
+  printf '%s' "$OUT"
+fi
