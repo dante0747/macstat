@@ -58,7 +58,7 @@ check "every box line is 78 columns"         widths_ok "$out"
 echo "color report"
 out=$(./macstat --color); status=$?
 check "exits 0"                              [ "$status" -eq 0 ]
-check "has color codes"                      has "$out" "$ESC["
+check "has color codes"                      has "$out" "${ESC}["
 check "is valid UTF-8"                       utf8_ok "$out"
 check "every box line is 78 columns"         widths_ok "$out"
 
