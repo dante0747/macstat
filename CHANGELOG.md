@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 — 2026-12-15
 
 - By default the report now uses your terminal's own colors: its text color, dimmed for the less important parts, with yellow and red only for warnings and problems. It fits any color scheme, dark or light.
 - `-c` / `--colorful` brings back the colorful look of 1.0.

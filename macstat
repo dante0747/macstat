@@ -8,7 +8,7 @@
 
 export LC_ALL=en_US.UTF-8   # "." decimals everywhere + unicode-aware string lengths
 
-VERSION=1.0.0
+VERSION=1.1.0
 W=78            # box width
 IW=$((W - 4))   # usable width inside a box
 LW=13           # label column width
