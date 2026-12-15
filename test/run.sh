@@ -7,7 +7,6 @@
 
 cd "$(dirname "$0")/.." || exit 1
 export LC_ALL=en_US.UTF-8
-shopt -s extglob
 
 ESC=$'\e'
 passes=0 fails=0
@@ -21,14 +20,15 @@ no_color() { ! grep -q "$ESC" <<< "$1"; }
 
 # Every line but the footer must be exactly 78 columns wide, colors aside.
 widths_ok() {
-  local line plain bad=0
-  while IFS= read -r line; do
-    plain=${line//${ESC}\[*([0-9;])m/}
+  local plain bad=0 text
+  # shellcheck disable=SC2001  # a ${1//pattern} is far too slow on these long lines in bash 3.2
+  text=$(sed "s/${ESC}\[[0-9;]*m//g" <<< "$1")
+  while IFS= read -r plain; do
     [[ $plain == "  macstat "* ]] && continue
     if (( ${#plain} != 78 )); then
       bad=1; printf '      %d columns: %s\n' "${#plain}" "$plain"
     fi
-  done <<< "$1"
+  done <<< "$text"
   return $bad
 }
 
