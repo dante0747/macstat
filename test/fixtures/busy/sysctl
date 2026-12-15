@@ -1,0 +1,9 @@
+#!/bin/bash
+# Fake sysctl: a 64 GB Mac (to match the fake vm_stat), elevated memory
+# pressure and 1.5 GB of swap in use.
+case "$*" in
+  "-n hw.memsize") echo 68719476736 ;;
+  "-n kern.memorystatus_vm_pressure_level") echo 2 ;;
+  "-n vm.swapusage") echo "total = 3072.00M  used = 1536.00M  free = 1536.00M  (encrypted)" ;;
+  *) exec /usr/sbin/sysctl "$@" ;;
+esac

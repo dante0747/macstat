@@ -24,17 +24,33 @@ Usage: ${0##*/} [options]
 
   -w, --watch [SECS]   live dashboard, refreshed every SECS seconds (default 3)
                        press q to quit, any other key to refresh right away
+  -c, --colorful       colorful output (the same as --theme vivid)
+  -t, --theme NAME     color theme: $THEME_LIST
+                       (default: terminal, which uses your terminal's own colors)
+                       to keep one, add 'export MACSTAT_THEME=NAME' to ~/.zshrc
+      --themes         show a preview of every theme
       --no-color       plain output (NO_COLOR=1 works too)
-      --color          force colors, e.g. when piping into 'less -R'
+      --color          keep colors when piping, e.g. into 'less -R'
   -v, --version        print the version
   -h, --help           show this help
 EOF
 }
 
-WATCH=0 INTERVAL=3 USE_COLOR=1 FORCE_COLOR=0
+THEMES=(terminal calm vivid mono light)
+THEME_LIST="terminal, calm, vivid, mono or light"
+WATCH=0 INTERVAL=3 USE_COLOR=1 FORCE_COLOR=0 PREVIEW=0
+THEME=${MACSTAT_THEME:-terminal} THEME_FROM=${MACSTAT_THEME:+MACSTAT_THEME}
 while (( $# )); do
   case $1 in
     -w|--watch)   WATCH=1; if [[ ${2:-} =~ ^[0-9]+$ ]]; then INTERVAL=$2; shift; fi ;;
+    -c|--colorful) THEME=vivid THEME_FROM='' ;;
+    -t|--theme)
+      if [[ -z ${2:-} || $2 == -* ]]; then
+        echo "macstat: $1 needs a theme name: $THEME_LIST" >&2; exit 1
+      fi
+      THEME=$2 THEME_FROM=''; shift ;;
+    --theme=*)    THEME=${1#--theme=} THEME_FROM='' ;;
+    --themes)     PREVIEW=1 ;;
     --no-color)   USE_COLOR=0 ;;
     --color)      FORCE_COLOR=1 ;;
     -h|--help)    usage; exit 0 ;;
@@ -43,30 +59,94 @@ while (( $# )); do
   esac
   shift
 done
+THEME=$(tr '[:upper:]' '[:lower:]' <<< "$THEME")
+case " ${THEMES[*]} " in
+  *" $THEME "*) ;;
+  *) echo "macstat: unknown theme '$THEME'${THEME_FROM:+ in $THEME_FROM}; choose $THEME_LIST" >&2; exit 1 ;;
+esac
 [[ $(uname -s) == Darwin ]] || { echo "macstat: this tool only runs on macOS" >&2; exit 1; }
 if (( ! FORCE_COLOR )) && [[ ! -t 1 || -n ${NO_COLOR:-} ]]; then USE_COLOR=0; fi
 (( INTERVAL < 1 )) && INTERVAL=1
 
 # ─────────────────────────────── styling ────────────────────────────────
 
+# A theme says how to color each part of the report:
+#   BOX LBL DIM TRACK   borders, labels, secondary text, the empty part of a bar
+#   OK WARN BAD         status: fine, worth a look, a problem
+#   FILL                a bar that is fine; it turns WARN or BAD past its thresholds
+#   HEAT                ...unless the theme has a heat gradient, used along every bar instead
+#   HEAD HOST TITLE     header border (one color or a gradient), host marker,
+#                       section titles: CPU memory GPU storage network power processes health
+#   MEM                 memory: apps, macOS (wired), compressed, cached files
+#   CPU RAM RX TX       process bars by CPU and by memory, download and upload arrows
+#   GLYPHS=1            also tell memory segments apart by pattern, not only by shade
+#   TRACK_CH FREE_CH    what the empty part of a bar and of the memory bar is drawn with
+# Colors are 256-color palette numbers, except in the terminal theme, which uses
+# plain SGR codes (39 default text, 2 dim, 33 yellow, 31 red) so that it follows
+# the colors of the terminal: dark or light, whatever its color scheme.
+set_theme() {
+  local v
+  TH_HEAT=() TH_GLYPHS=0 TH_TRACK_CH='█' TH_FREE_CH='█'
+  case $1 in
+    terminal)  # the terminal's own text color, dimmed for the less important parts
+      TH_BOX=2 TH_LBL=2 TH_DIM=2 TH_TRACK=2 TH_OK=39 TH_WARN=33 TH_BAD=31 TH_FILL=39
+      TH_HEAD=(2) TH_HOST=39 TH_TITLE=(39 39 39 39 39 39 39 39)
+      TH_MEM=(39 39 39 39) TH_CPU=39 TH_RAM=39 TH_RX=39 TH_TX=39
+      TH_GLYPHS=1 TH_TRACK_CH='░' TH_FREE_CH='·'
+      return ;;
+    calm)   # muted greys and a single soft-blue accent; other colors only flag problems
+      TH_BOX=239 TH_LBL=245 TH_DIM=243 TH_TRACK=236 TH_OK=108 TH_WARN=179 TH_BAD=167 TH_FILL=110
+      TH_HEAD=(239) TH_HOST=110 TH_TITLE=(110 110 110 110 110 110 110 110)
+      TH_MEM=(110 67 146 60) TH_CPU=110 TH_RAM=110 TH_RX=110 TH_TX=110 ;;
+    vivid)  # the original rainbow look
+      TH_BOX=240 TH_LBL=246 TH_DIM=244 TH_TRACK=237 TH_OK=114 TH_WARN=221 TH_BAD=203 TH_FILL=114
+      TH_HEAT=(42 78 114 150 186 222 221 215 209 203 197)
+      TH_HEAD=(81 75 69 105 141 177 213 212 211 210 209 215 221) TH_HOST=213
+      TH_TITLE=(117 183 156 222 80 210 147 114)
+      TH_MEM=(75 215 176 30) TH_CPU=117 TH_RAM=183 TH_RX=114 TH_TX=117 ;;
+    mono)   # shades of grey only; ✓ ▲ ✗ and bold carry the meaning
+      TH_BOX=240 TH_LBL=246 TH_DIM=244 TH_TRACK=237 TH_OK=250 TH_WARN=255 TH_BAD=255 TH_FILL=250
+      TH_HEAD=(240) TH_HOST=255 TH_TITLE=(255 255 255 255 255 255 255 255)
+      TH_MEM=(254 250 246 242) TH_CPU=250 TH_RAM=250 TH_RX=250 TH_TX=250 TH_GLYPHS=1 ;;
+    light)  # darker inks for terminals with a white or light background
+      TH_BOX=249 TH_LBL=242 TH_DIM=243 TH_TRACK=254 TH_OK=28 TH_WARN=130 TH_BAD=160 TH_FILL=25
+      TH_HEAD=(249) TH_HOST=25 TH_TITLE=(25 25 25 25 25 25 25 25)
+      TH_MEM=(25 130 97 30) TH_CPU=25 TH_RAM=25 TH_RX=25 TH_TX=25 ;;
+  esac
+  # palette numbers -> SGR codes
+  for v in TH_BOX TH_LBL TH_DIM TH_TRACK TH_OK TH_WARN TH_BAD TH_FILL TH_HOST TH_CPU TH_RAM TH_RX TH_TX; do
+    printf -v "$v" '38;5;%s' "${!v}"
+  done
+  TH_HEAT=("${TH_HEAT[@]/#/38;5;}") TH_HEAD=("${TH_HEAD[@]/#/38;5;}")
+  TH_TITLE=("${TH_TITLE[@]/#/38;5;}") TH_MEM=("${TH_MEM[@]/#/38;5;}")
+}
+
 ESC=$'\e'
-if (( USE_COLOR )); then
-  RST=$'\e[0m' BLD=$'\e[1m'
-  C_BOX=$'\e[38;5;240m' C_LBL=$'\e[38;5;246m' C_DIM=$'\e[38;5;244m'
-  C_OK=$'\e[38;5;114m' C_WARN=$'\e[38;5;221m' C_BAD=$'\e[38;5;203m'
-  T_FG=$'\e[38;5;237m' T_BG=$'\e[48;5;237m'          # empty bar track
-else
-  RST='' BLD='' C_BOX='' C_LBL='' C_DIM='' C_OK='' C_WARN='' C_BAD='' T_FG='' T_BG=''
-fi
-HEAT=(42 78 114 150 186 222 221 215 209 203 197)      # green → red along a bar
-RAINBOW=(81 75 69 105 141 177 213 212 211 210 209 215 221)
 PART=('' '▏' '▎' '▍' '▌' '▋' '▊' '▉')                 # 1/8 .. 7/8 of a cell
+MEM_GLYPH=('█' '▓' '▒' '░')                           # memory segments without color
+
+fg() { if (( USE_COLOR )); then REPLY="${ESC}[${1}m"; else REPLY=''; fi; }   # <SGR code>
+
+use_theme() {
+  set_theme "$1"
+  if (( USE_COLOR )); then
+    RST=$'\e[0m' BLD=$'\e[1m'
+    fg "$TH_BOX"; C_BOX=$REPLY;  fg "$TH_LBL"; C_LBL=$REPLY;   fg "$TH_DIM"; C_DIM=$REPLY
+    fg "$TH_OK";  C_OK=$REPLY;   fg "$TH_WARN"; C_WARN=$REPLY; fg "$TH_BAD"; C_BAD=$REPLY
+    fg "$TH_FILL"; C_FILL=$REPLY
+    fg "$TH_TRACK"; T_FG=$REPLY                              # empty part of a bar
+    T_BG=''                                                  # ...as a background, for partly filled cells
+    [[ $TH_TRACK == 38\;5\;* ]] && T_BG="${ESC}[48;5;${TH_TRACK#38;5;}m"
+  else
+    RST='' BLD='' C_BOX='' C_LBL='' C_DIM='' C_OK='' C_WARN='' C_BAD='' C_FILL='' T_FG='' T_BG=''
+  fi
+}
+use_theme "$THEME"
 
 # Helpers return their result in REPLY so that nothing needs a subshell.
 # Note: macOS bash 3.2 reads a multibyte character right after "$name" as part of
 # the name, so variables directly followed by one must always be written ${name}.
 
-fg()     { if (( USE_COLOR )); then REPLY="${ESC}[38;5;${1}m"; else REPLY=''; fi; }
 vislen() { # length without colors; a loop, as a ${s//pattern} here is very slow in bash 3.2
   local s=$1 t n=0
   while [[ $s == *"${ESC}["* ]]; do
@@ -89,10 +169,12 @@ tenths() {
 pct() { printf -v REPLY '%5s' "$(( $1 / 10 )).$(( $1 % 10 ))%"; }  # tenths -> " 45.3%"
 
 # color for a value in tenths of a percent:  sev <tenths> [warn=700] [bad=900]
+# REPLY is the text color, BAR_C the matching bar color for "bar"
 sev() {
-  if (( $1 >= ${3:-900} )); then REPLY=$C_BAD
-  elif (( $1 >= ${2:-700} )); then REPLY=$C_WARN
-  else REPLY=$C_OK; fi
+  if (( $1 >= ${3:-900} )); then REPLY=$C_BAD BAR_C=$TH_BAD
+  elif (( $1 >= ${2:-700} )); then REPLY=$C_WARN BAR_C=$TH_WARN
+  else REPLY=$C_FILL BAR_C=$TH_FILL; fi
+  (( ${#TH_HEAT[@]} )) && BAR_C=heat
 }
 
 # bytes -> "29.0 GB":  human <bytes> [1024|1000]
@@ -130,17 +212,18 @@ clip() {
   REPLY="$out$RST"
 }
 
-# smooth progress bar:  bar <percent> <width> [heat|<256-color>]
+# smooth progress bar:  bar <percent> <width> <heat|SGR color>
 bar() {
-  local w=$2 mode=${3:-heat} t i e full rem col s=''
+  local w=$2 mode=${3:-$TH_FILL} t i e full rem col s=''
   tenths "$1"; t=$REPLY; (( t > 1000 )) && t=1000
   e=$(( (t * w * 8 + 500) / 1000 )); full=$(( e / 8 )); rem=$(( e % 8 ))
   for (( i = 0; i < w; i++ )); do
     if (( USE_COLOR )); then
-      if [[ $mode == heat ]]; then col=${HEAT[i * ${#HEAT[@]} / w]}; else col=$mode; fi
-      if (( i < full )); then s+="${ESC}[38;5;${col}m█"
-      elif (( i == full && rem > 0 )); then s+="${ESC}[38;5;${col}m${T_BG}${PART[rem]}${ESC}[49m"
-      else s+="${T_FG}█"; fi
+      if [[ $mode == heat ]]; then col=${TH_HEAT[i * ${#TH_HEAT[@]} / w]}; else col=$mode; fi
+      if (( i < full )); then s+="${ESC}[${col}m█"
+      elif (( i == full && rem > 0 )); then
+        if [[ -n $T_BG ]]; then s+="${ESC}[${col}m${T_BG}${PART[rem]}${ESC}[49m"; else s+="${ESC}[${col}m${PART[rem]}"; fi
+      else s+="${T_FG}${TH_TRACK_CH}"; fi
     else
       if (( i < full )); then s+='█'
       elif (( i == full && rem > 0 )); then s+=${PART[rem]}
@@ -158,10 +241,11 @@ stack() {
   for seg in "$@"; do
     b=${seg%%:*}; rest=${seg#*:}; col=${rest%%:*}; ch=${rest#*:}
     cum=$(( cum + b )); end=$(( (cum * w + total / 2) / total )); (( end > w )) && end=$w
-    (( USE_COLOR )) && ch="${ESC}[38;5;${col}m█"
+    (( USE_COLOR && ! TH_GLYPHS )) && ch='█'
+    (( USE_COLOR )) && ch="${ESC}[${col}m${ch}"
     for (( ; pos < end; pos++ )); do s+=$ch; done
   done
-  for (( ; pos < w; pos++ )); do if (( USE_COLOR )); then s+="${T_FG}█"; else s+='·'; fi; done
+  for (( ; pos < w; pos++ )); do if (( USE_COLOR )); then s+="${T_FG}${TH_FREE_CH}"; else s+='·'; fi; done
   REPLY="$s$RST"
 }
 
@@ -246,12 +330,12 @@ net_bytes() { # rx and tx byte counters of the default interface
 }
 
 collect() {
-  local f=$TMPD top_pid r1=0 t1=0 r2=0 t2=0 k a b c internal pids p n j th b_out line
+  local f=$TMPD top_pid r1=0 t1=0 r2=0 t2=0 k a b c d pids p n j th b_out line
   local main size avail mnt name
 
   # Everything that needs a time window samples in parallel during one second.
   top -l 2 -s 1 -n 8 -o cpu -stats pid,command,cpu >"$f/cpu" 2>/dev/null & top_pid=$!
-  top -l 1 -n 6 -o mem -stats pid,command,mem >"$f/mem" 2>/dev/null &
+  top -l 1 -o mem -stats pid,mem,uid,command >"$f/mem" 2>/dev/null &   # every process
   iostat -d -c 2 -w 1 >"$f/io" 2>/dev/null &
 
   NET_IF=$(route -n get default 2>/dev/null | awk '/interface:/ { print $2; exit }')
@@ -270,24 +354,30 @@ collect() {
     [[ -z $NET_PORT && $NET_IF == utun* ]] && NET_PORT="VPN tunnel"
   fi
 
-  # memory, with the same categories as Activity Monitor
-  internal=$(sysctl -n vm.page_pageable_internal_count 2>/dev/null)
-  set -- $(vm_stat | awk -v internal="${internal:-0}" '
+  # Memory, from a single vm_stat snapshot so that the parts add up. Every page
+  # macOS manages is exactly one of: free, wired, held by the compressor, or
+  # anonymous (app) or file-backed (cache) memory. App memory and cached files
+  # follow Activity Monitor: purgeable app memory counts as cache.
+  set -- $(vm_stat | awk '
     /page size of/ { for (i = 1; i <= NF; i++) if ($i == "of") ps = $(i + 1) }
-    /^Pages wired down/             { wired = $NF + 0 }
-    /^Pages purgeable/              { purg  = $NF + 0 }
-    /^File-backed pages/            { fileb = $NF + 0 }
-    /^Pages occupied by compressor/ { comp  = $NF + 0 }
-    /^Anonymous pages/              { anon  = $NF + 0 }
+    /^Pages free/                   { free   = $NF + 0 }
+    /^Pages wired down/             { wired  = $NF + 0 }
+    /^Pages purgeable/              { purg   = $NF + 0 }
+    /^File-backed pages/            { fileb  = $NF + 0 }
+    /^Pages stored in compressor/   { stored = $NF + 0 }
+    /^Pages occupied by compressor/ { comp   = $NF + 0 }
+    /^Anonymous pages/              { anon   = $NF + 0 }
     END {
-      if (internal == 0) internal = anon
-      app = (internal - purg) * ps; if (app < 0) app = 0
-      printf "%.0f %.0f %.0f %.0f\n", app, wired * ps, comp * ps, (fileb + purg) * ps
+      if (purg > anon) purg = anon
+      printf "%.0f %.0f %.0f %.0f %.0f %.0f\n", (anon - purg) * ps, wired * ps, comp * ps,
+             (fileb + purg) * ps, free * ps, stored * ps
     }')
-  MEM_APP=${1:-0} MEM_WIRED=${2:-0} MEM_COMP=${3:-0} MEM_CACHED=${4:-0}
+  MEM_APP=${1:-0} MEM_WIRED=${2:-0} MEM_COMP=${3:-0} MEM_CACHED=${4:-0} MEM_FREE=${5:-0} MEM_STORED=${6:-0}
   MEM_USED=$(( MEM_APP + MEM_WIRED + MEM_COMP ))
+  MEM_AVAIL=$(( MEM_CACHED + MEM_FREE ))
+  # whatever is left was claimed by firmware and hardware before macOS started
+  MEM_RESERVED=$(( MEM_TOTAL - MEM_USED - MEM_AVAIL )); (( MEM_RESERVED < 0 )) && MEM_RESERVED=0
   MEM_PRESSURE=$(sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null)
-  MEM_AVAIL_PCT=$(sysctl -n kern.memorystatus_level 2>/dev/null)
   SWAP_USED=$(sysctl -n vm.swapusage 2>/dev/null | awk '
     { for (i = 1; i <= NF; i++) if ($i == "used") v = $(i + 2) }
     END { u = substr(v, length(v))
@@ -372,15 +462,24 @@ collect() {
           if (tot != "") printf "PROCS\t%s\t%s\t%s\n", tot, run, thr }' "$f/cpu")
   calc "100 - $CPU_IDLE"; CPU_USED=$REPLY
 
-  while IFS=$'\t' read -r a b c; do
-    PM_PID+=("$a"); PM_VAL+=("$b"); PM_NAME+=("$c")
-  done < <(awk '
+  # largest processes by memory, and the memory of all processes by who runs them:
+  # this user, other people logged in, or macOS itself (system accounts, uid < 500)
+  PROC_N=0 PROC_MINE=0 PROC_SYS=0 PROC_OTHERS=0
+  while IFS=$'\t' read -r k a b c d; do
+    case $k in
+      P) PM_PID+=("$a"); PM_VAL+=("$b"); PM_NAME+=("$c") ;;
+      T) PROC_N=$a PROC_MINE=$b PROC_SYS=$c PROC_OTHERS=$d ;;
+    esac
+  done < <(awk -v me="$UID" '
     /^PID/ { rows = 1; next }
-    rows && $1 ~ /^[0-9]+$/ && n < 5 {
-      v = $NF; sub(/[+-]$/, "", v); u = substr(v, length(v))
+    rows && $1 ~ /^[0-9]+$/ {
+      v = $2; sub(/[+-]$/, "", v); u = substr(v, length(v))
       m = (u == "G") ? 1073741824 : (u == "M") ? 1048576 : (u == "K") ? 1024 : 1
-      name = $2; for (i = 3; i < NF; i++) name = name " " $i
-      printf "%s\t%.0f\t%s\n", $1, (v + 0) * m, name; n++ }' "$f/mem")
+      b = (v + 0) * m; uid = $3 + 0; all++
+      if (uid == me) mine += b; else if (uid >= 500 && uid < 2147483648) others += b; else sys += b
+      if (n < 5) { name = $4; for (i = 5; i <= NF; i++) name = name " " $i
+                   printf "P\t%s\t%.0f\t%s\n", $1, b, name; n++ } }
+    END { printf "T\t%d\t%.0f\t%.0f\t%.0f\n", all, mine, sys, others }' "$f/mem")
 
   # top cuts names at 16 characters; ask ps for the full ones
   pids="${PC_PID[*]} ${PM_PID[*]}"; pids=${pids// /,}; pids=${pids#,}; pids=${pids%,}
@@ -396,17 +495,17 @@ collect() {
 # ─────────────────────────────── sections ───────────────────────────────
 
 section_header() {
-  local s='' i n=$(( W - 2 )) np=${#RAINBOW[@]} L='' R='' os dt
+  local s='' i n=$(( W - 2 )) np=${#TH_HEAD[@]} L='' R='' os dt
   if (( USE_COLOR )); then
-    for (( i = 0; i < n; i++ )); do s+="${ESC}[38;5;${RAINBOW[i * np / n]}m─"; done
-    fg "${RAINBOW[0]}"; L=$REPLY; fg "${RAINBOW[np - 1]}"; R=$REPLY
+    for (( i = 0; i < n; i++ )); do s+="${ESC}[${TH_HEAD[i * np / n]}m─"; done
+    fg "${TH_HEAD[0]}"; L=$REPLY; fg "${TH_HEAD[np - 1]}"; R=$REPLY
   else
     hline "$n"; s=$REPLY
   fi
   os="macOS ${OS_NAME:+$OS_NAME }$OS_VER ($OS_BUILD)"
   dt=$(date '+%a %d %b %Y · %H:%M:%S')
   emit "${L}╭${s}${R}╮${RST}"
-  fg 213; lr "${REPLY}◆${RST} ${BLD}${HOST}${RST}" "${C_DIM}${dt}${RST}"; row "$REPLY" "$L" "$R"
+  fg "$TH_HOST"; lr "${REPLY}◆${RST} ${BLD}${HOST}${RST}" "${C_DIM}${dt}${RST}"; row "$REPLY" "$L" "$R"
   row "${MODEL} ${C_DIM}·${RST} ${CHIP} ${C_DIM}·${RST} $(( MEM_TOTAL / 1073741824 )) GB ${C_DIM}·${RST} ${os}" "$L" "$R"
   row "${C_DIM}up ${UPTIME} · since $(date -r "$BOOT" '+%a %d %b, %H:%M') · user ${USER}${RST}" "$L" "$R"
   emit "${L}╰${s}${R}╯${RST}"
@@ -414,60 +513,79 @@ section_header() {
 
 section_cpu() {
   local t c v lp
-  box_open "▣" "CPU" 117
+  box_open "▣" "CPU" "${TH_TITLE[0]}"
   kv "Chip" "${BLD}${CHIP}${RST} ${C_DIM}·${RST} ${CORES}"
   tenths "$CPU_USED"; t=$REPLY; sev "$t"; c=$REPLY; pct "$t"; v=$REPLY
-  bar "$CPU_USED" "$BW"
+  bar "$CPU_USED" "$BW" "$BAR_C"
   kv "Usage" "$REPLY  ${c}${BLD}${v}${RST}   ${C_DIM}user ${CPU_USER}% · sys ${CPU_SYS}%${RST}"
   calc "$LOAD1 * 100 / $NCPU"; lp=$REPLY
   tenths "$lp"; sev "$REPLY"; c=$REPLY
   printf -v v '%5s' "$LOAD1"
-  bar "$lp" "$BW"
+  bar "$lp" "$BW" "$BAR_C"
   kv "Load" "$REPLY  ${c}${BLD}${v}${RST}   ${C_DIM}5m ${LOAD5} · 15m ${LOAD15}${RST}"
   kv "Tasks" "${N_PROCS} processes ${C_DIM}·${RST} ${N_THREADS} threads ${C_DIM}·${RST} ${N_RUN} running"
   box_close
 }
 
-legend() { # <color> <char> <label> <bytes>  -> REPLY
-  local sw l
-  if (( USE_COLOR )); then fg "$1"; sw="${REPLY}■${RST}"; else sw=$2; fi
-  fit "$3" 11; l=$REPLY
-  human "$4"; fit "$REPLY" 8 r
-  REPLY="$sw ${C_LBL}${l}${RST}${REPLY}"
+# one line of the memory table:  mrow <name> <bytes> <what it means> [segment]
+# With a segment (0-3: the bar's parts, 4: free) the line is an indented part
+# with its color key; without one it is a group, with the amount in bold.
+mrow() {
+  local name sw amt b=$BLD
+  if [[ -n ${4:-} ]]; then
+    if (( $4 == 4 )); then
+      if (( ! USE_COLOR )); then sw='·'; elif (( TH_GLYPHS )); then sw="${T_FG}${TH_FREE_CH}${RST}"; else sw="${T_FG}■${RST}"; fi
+    elif (( USE_COLOR )); then
+      fg "${TH_MEM[$4]}"
+      if (( TH_GLYPHS )); then sw="${REPLY}${MEM_GLYPH[$4]}${RST}"; else sw="${REPLY}■${RST}"; fi
+    else
+      sw=${MEM_GLYPH[$4]}
+    fi
+    fit "$1" 16; name="  $sw ${REPLY}" b=''
+  else
+    fit "$1" 20; name="${C_LBL}${REPLY}${RST}"
+  fi
+  human "$2"; fit "$REPLY" 8 r; amt="${b}${REPLY}${RST}"
+  row "${name}${amt}  ${C_DIM}$3${RST}"
 }
 
 section_memory() {
-  local t c v used total a b ps swap
-  box_open "▤" "Memory" 183
+  local t c v used total p ps hint
+  box_open "▤" "Memory" "${TH_TITLE[1]}"
   t=$(( MEM_USED * 1000 / MEM_TOTAL ))
   sev "$t" 750 900; c=$REPLY; pct "$t"; v=$REPLY
   human "$MEM_USED"; used=$REPLY; human "$MEM_TOTAL"; total=$REPLY
-  stack "$BW" "$MEM_TOTAL" "$MEM_APP:75:█" "$MEM_WIRED:215:▓" "$MEM_COMP:176:▒" "$MEM_CACHED:30:░"
-  kv "Used" "$REPLY  ${c}${BLD}${v}${RST}   ${used} ${C_DIM}of${RST} ${total}"
-  legend 75 '█' "App" "$MEM_APP"; a=$REPLY
-  legend 176 '▒' "Compressed" "$MEM_COMP"; b=$REPLY
-  kv "" "$a    $b"
-  legend 215 '▓' "Wired" "$MEM_WIRED"; a=$REPLY
-  legend 30 '░' "Cached" "$MEM_CACHED"; b=$REPLY
-  kv "" "$a    $b"
+  stack "$BW" "$MEM_TOTAL" "$MEM_APP:${TH_MEM[0]}:${MEM_GLYPH[0]}" "$MEM_WIRED:${TH_MEM[1]}:${MEM_GLYPH[1]}" \
+        "$MEM_COMP:${TH_MEM[2]}:${MEM_GLYPH[2]}" "$MEM_CACHED:${TH_MEM[3]}:${MEM_GLYPH[3]}"
+  kv "Used" "$REPLY  ${c}${BLD}${v}${RST}   ${BLD}${used}${RST} ${C_DIM}of${RST} ${total}"
+  mrow "Apps" "$MEM_APP" "your apps plus macOS background services" 0
+  mrow "macOS (wired)" "$MEM_WIRED" "kernel, drivers and graphics; always in RAM" 1
+  if (( MEM_STORED > 0 )); then human "$MEM_STORED"; hint="packs $REPLY of idle app memory"
+  else hint="idle app memory, packed to save room"; fi
+  mrow "Compressed" "$MEM_COMP" "$hint" 2
+  mrow "Available" "$MEM_AVAIL" "memory apps can have right away"
+  mrow "Cached files" "$MEM_CACHED" "file data kept for speed; freed when needed" 3
+  mrow "Free" "$MEM_FREE" "not in use at all" 4
+  mrow "Reserved" "$MEM_RESERVED" "set aside by firmware before macOS starts"
   case $MEM_PRESSURE in
-    4) ps="${C_BAD}● Critical${RST}" ;;
-    2) ps="${C_WARN}● Elevated${RST}" ;;
-    *) ps="${C_OK}● Normal${RST}" ;;
+    4) c=$C_BAD p="● Critical" ;;
+    2) c=$C_WARN p="● Elevated" ;;
+    *) c=$C_OK p="● Normal" ;;
   esac
-  human "$SWAP_USED"; swap=$REPLY
-  kv "Pressure" "$ps   ${C_DIM}${MEM_AVAIL_PCT:-?}% available · swap ${swap} used${RST}"
+  fit "Pressure" $(( LW - 1 )); ps="${C_LBL}${REPLY}${RST} "
+  fit "$p" 15; row "${ps}${c}${REPLY}${RST}  ${C_DIM}how hard macOS works to keep memory free${RST}"
+  mrow "Swap" "$SWAP_USED" "app memory moved to disk when RAM runs short"
   box_close
 }
 
 section_gpu() {
   local c v m
-  box_open "◈" "GPU" 156
+  box_open "◈" "GPU" "${TH_TITLE[2]}"
   kv "Chip" "${BLD}${GPU_MODEL:-unknown}${RST}${GPU_CORES:+ ${C_DIM}·${RST} $GPU_CORES cores}"
   if [[ $GPU_UTIL != - ]]; then
     sev "$(( GPU_UTIL * 10 ))"; c=$REPLY; pct "$(( GPU_UTIL * 10 ))"; v=$REPLY
     human "$GPU_MEM"; m=$REPLY
-    bar "$GPU_UTIL" "$BW"
+    bar "$GPU_UTIL" "$BW" "$BAR_C"
     kv "Usage" "$REPLY  ${c}${BLD}${v}${RST}   ${C_DIM}${m} memory in use${RST}"
   else
     kv "Usage" "${C_DIM}not reported by this GPU${RST}"
@@ -477,14 +595,14 @@ section_gpu() {
 
 section_disks() {
   local i used t c v free total
-  box_open "◉" "Storage" 222
+  box_open "◉" "Storage" "${TH_TITLE[3]}"
   for i in "${!DISK_NAME[@]}"; do
     used=$(( DISK_SIZE[i] - DISK_AVAIL[i] ))
     t=$(( DISK_SIZE[i] > 0 ? used * 1000 / DISK_SIZE[i] : 0 ))
     sev "$t" 800 900; c=$REPLY; pct "$t"; v=$REPLY
     human "${DISK_AVAIL[i]}" 1000; free=$REPLY
     human "${DISK_SIZE[i]}" 1000; total=$REPLY
-    bar "$(( t / 10 )).$(( t % 10 ))" "$BW"
+    bar "$(( t / 10 )).$(( t % 10 ))" "$BW" "$BAR_C"
     kv "${DISK_NAME[i]}" "$REPLY  ${c}${BLD}${v}${RST}   ${free} free ${C_DIM}of ${total}${RST}"
   done
   kv "Activity" "${IO_MBS:-0.0} MB/s ${C_DIM}read + write right now${RST}"
@@ -493,7 +611,7 @@ section_disks() {
 
 section_network() {
   local rx tx rxt txt dn up
-  box_open "⇅" "Network" 80
+  box_open "⇅" "Network" "${TH_TITLE[4]}"
   if [[ -z $NET_IF ]]; then
     kv "Status" "${C_WARN}● offline${RST} ${C_DIM}— no default route${RST}"
   else
@@ -502,7 +620,7 @@ section_network() {
     human "$NET_TX_RATE" 1000; tx="$REPLY/s"
     human "$NET_RX" 1000; fit "$REPLY" 11; rxt=$REPLY
     human "$NET_TX" 1000; txt=$REPLY
-    fg 114; dn=$REPLY; fg 117; up=$REPLY
+    fg "$TH_RX"; dn=$REPLY; fg "$TH_TX"; up=$REPLY
     kv "Right now" "${dn}↓${RST} ${BLD}${rx}${RST}  ${up}↑${RST} ${BLD}${tx}${RST}"
     kv "Transferred" "${dn}↓${RST} ${rxt}  ${up}↑${RST} ${txt}  ${C_DIM}since the link came up${RST}"
   fi
@@ -511,9 +629,9 @@ section_network() {
 
 section_power() {
   local col st extra b v
-  box_open "ϟ" "Power & Thermal" 210
+  box_open "ϟ" "Power & Thermal" "${TH_TITLE[5]}"
   if (( BATT )); then
-    if (( BATT_PCT <= 20 )); then col=203; elif (( BATT_PCT <= 50 )); then col=221; else col=114; fi
+    if (( BATT_PCT <= 20 )); then col=$TH_BAD; elif (( BATT_PCT <= 50 )); then col=$TH_WARN; else col=$TH_FILL; fi
     bar "$BATT_PCT" "$BW" "$col"; b=$REPLY
     st=$BATT_STATE
     case $BATT_STATE in
@@ -540,9 +658,9 @@ section_power() {
 
 section_procs() {
   local i n max l r name v bars
-  box_open "≡" "Top Processes" 147
-  fg 117; l="${REPLY}${BLD}By CPU${RST}"
-  fg 183; r="${REPLY}${BLD}By Memory${RST}"
+  box_open "≡" "Top Processes" "${TH_TITLE[6]}"
+  fg "$TH_CPU"; l="${REPLY}${BLD}By CPU${RST}"
+  fg "$TH_RAM"; r="${REPLY}${BLD}By Memory${RST}"
   spaces 30; row "  $l$REPLY$r"
   n=${#PC_PID[@]}; (( ${#PM_PID[@]} > n )) && n=${#PM_PID[@]}
   max=${PM_VAL[0]:-1}; (( max > 0 )) || max=1
@@ -551,7 +669,7 @@ section_procs() {
     if [[ -n ${PC_PID[i]:-} ]]; then
       fit "${PC_NAME[i]}" 18; name=$REPLY
       printf -v v '%6s' "${PC_VAL[i]}%"
-      bar "${PC_VAL[i]}" 6 117; bars=$REPLY
+      bar "${PC_VAL[i]}" 6 "$TH_CPU"; bars=$REPLY
       l="${name} ${bars} ${BLD}${v}${RST}"
     else
       spaces 32; l=$REPLY
@@ -559,11 +677,20 @@ section_procs() {
     if [[ -n ${PM_PID[i]:-} ]]; then
       fit "${PM_NAME[i]}" 18; name=$REPLY
       human "${PM_VAL[i]}"; fit "$REPLY" 8 r; v=$REPLY
-      bar "$(( PM_VAL[i] * 100 / max ))" 6 183; bars=$REPLY
+      bar "$(( PM_VAL[i] * 100 / max ))" 6 "$TH_RAM"; bars=$REPLY
       r="${name} ${bars} ${BLD}${v}${RST}"
     fi
     row "  $l    $r"
   done
+  if (( PROC_N > 0 )); then
+    row ""
+    human "$PROC_MINE"; v="${BLD}${REPLY}${RST} yours"
+    human "$PROC_SYS"; v+=" ${C_DIM}·${RST} ${BLD}${REPLY}${RST} macOS"
+    if (( PROC_OTHERS > 0 )); then human "$PROC_OTHERS"; v+=" ${C_DIM}·${RST} ${BLD}${REPLY}${RST} other users"
+    else v+=" system"; fi
+    row "  All ${PROC_N} processes: $v"
+    row "  ${C_DIM}As in Activity Monitor, memory shared between processes isn't counted${RST}"
+  fi
   box_close
 }
 
@@ -609,7 +736,7 @@ section_health() {
   elif (( nwarn )); then verdict="${C_WARN}${BLD}mostly fine${RST}"
   else verdict="${C_OK}${BLD}all clear${RST}"; fi
 
-  box_open "✚" "Health" 114
+  box_open "✚" "Health" "${TH_TITLE[7]}"
   for i in "${items[@]}"; do
     lvl=${i%%|*} msg=${i#*|}
     case $lvl in
@@ -627,6 +754,35 @@ section_health() {
   fi
   row "$REPLY"
   box_close
+}
+
+preview_themes() {
+  local t d s
+  OUT=''
+  (( USE_COLOR )) || emit "  Colors are off here: run this in a terminal, or add --color."
+  for t in "${THEMES[@]}"; do
+    use_theme "$t"
+    case $t in
+      terminal) d="your terminal's own colors, on dark or light · the default" ;;
+      calm)  d="muted greys and one soft-blue accent" ;;
+      vivid) d="the colorful look, also with -c" ;;
+      mono)  d="shades of grey only" ;;
+      light) d="darker colors for terminals with a light background" ;;
+    esac
+    box_open "◆" "$t" "${TH_TITLE[0]}"
+    row "${C_DIM}${d}${RST}"
+    sev 350; bar 35 14 "$BAR_C"; s="$REPLY  "
+    sev 750; bar 75 14 "$BAR_C"; s+="$REPLY  "
+    sev 950; bar 95 14 "$BAR_C"; s+="$REPLY  "
+    stack 14 100 "35:${TH_MEM[0]}:${MEM_GLYPH[0]}" "12:${TH_MEM[1]}:${MEM_GLYPH[1]}" \
+          "10:${TH_MEM[2]}:${MEM_GLYPH[2]}" "18:${TH_MEM[3]}:${MEM_GLYPH[3]}"
+    row "$s$REPLY  ${C_OK}✓${RST} ${C_WARN}▲${RST} ${C_BAD}✗${RST}"
+    box_close
+  done
+  use_theme "$THEME"
+  emit "  Use one with ${BLD}--theme NAME${RST}, or ${BLD}-c${RST} for vivid. To keep one, add to ~/.zshrc:"
+  emit "  ${BLD}export MACSTAT_THEME=NAME${RST}"
+  printf '%s' "$OUT"
 }
 
 render() {
@@ -648,6 +804,8 @@ render() {
 }
 
 # ───────────────────────────────── main ─────────────────────────────────
+
+if (( PREVIEW )); then preview_themes; exit 0; fi
 
 TMPD=$(mktemp -d "${TMPDIR:-/tmp}/macstat.XXXXXX") || exit 1
 cleanup() {

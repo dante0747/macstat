@@ -1,0 +1,28 @@
+#!/bin/bash
+# Fake vm_stat: a 64 GB Mac short on memory, with 32 GB of app memory packed
+# into 10.7 GB by the compressor (16 KB pages, as on Apple silicon).
+cat <<'X'
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                    22473.
+Pages active:                                1500000.
+Pages inactive:                              1450000.
+Pages speculative:                             20000.
+Pages throttled:                                   0.
+Pages wired down:                             450000.
+Pages purgeable:                               60000.
+"Translation faults":                       91234567.
+Pages copy-on-write:                         2345678.
+Pages zero filled:                          45678901.
+Pages reactivated:                           1234567.
+Pages purged:                                 234567.
+File-backed pages:                            970000.
+Anonymous pages:                             2000000.
+Pages stored in compressor:                  2100000.
+Pages occupied by compressor:                 700000.
+Decompressions:                              3456789.
+Compressions:                                5678901.
+Pageins:                                     4567890.
+Pageouts:                                      12345.
+Swapins:                                       23456.
+Swapouts:                                      34567.
+X
